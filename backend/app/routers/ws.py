@@ -36,6 +36,11 @@ OUTPUT_QUEUE_MAX = 500
 # 4410): the client reconnects and the handshake then reports the real state —
 # a restarted session re-attaches, a deleted one gets 4404, a stopped one 4410.
 CLOSE_DETACHED = 4409
+# More than MAX_SUBSCRIBERS_PER_SESSION tabs/devices on one session.
+CLOSE_TOO_MANY_VIEWERS = 4429
+# Backend shutting down for a restart; the client retries and the session is
+# recovered (recovery.enabled) on the next attach.
+CLOSE_SERVER_RESTART = 1012
 
 # Private-mode SET sequences that make the terminal emit input on their own
 # (mouse position/button reports, focus in/out). A full-screen TUI (Claude Code,
@@ -129,10 +134,9 @@ async def terminal_ws(websocket: WebSocket, session_id: str):
     # Recovery: re-spawn PTY on first WS connect after restart
     if session.status == SessionStatus.RECOVERY_PENDING:
         try:
-            from app.services.recovery import load_recovery
+            from app.services.recovery import get_recovery_data
             from app.services.session_service import recover_session
-            from app.config import get_settings as _gs
-            recovery_data = load_recovery(_gs().recovery_ttl_hours) or {}
+            recovery_data = get_recovery_data()
             session = await recover_session(session_id, user_id, recovery_data)
             logger.info("Recovered session %s", session_id[:8])
         except Exception as e:
@@ -148,143 +152,166 @@ async def terminal_ws(websocket: WebSocket, session_id: str):
         await websocket.close(code=4410, reason="Session process not attached — restart it")
         return
 
-    # Echo `nexus-auth` subprotocol so the browser doesn't reject the handshake
-    accept_subprotocol = "nexus-auth" if subprotocol_header.startswith("nexus-auth, ") else None
-    await websocket.accept(subprotocol=accept_subprotocol)
-    _active_websockets.add(websocket)
-    metrics.ws_connections_total.inc()
-    metrics.ws_connections_active.inc()
-
-    try:
-        await db.execute(
-            "INSERT INTO audit_log (user_id, action, detail, ip_address) VALUES (?, ?, ?, ?)",
-            (user_id, "WS_CONNECT", json.dumps({"session_id": session_id}),
-             _real_ip(websocket)),
-        )
-    except Exception:
-        logger.warning("Failed to write WS_CONNECT audit log for session %s", session_id[:8])
-
     # Subscribe to the shared broadcaster — one PTY reader serves all connected tabs.
-    # Subscribe BEFORE handling replay so the alt-screen repaint we trigger below is
-    # captured by this connection's queue rather than lost before the writer starts.
-    output_queue = pty_broadcaster.subscribe(session_id)
+    # Subscribe BEFORE accepting, so a connection over the per-session viewer cap
+    # is refused before it is registered anywhere, and BEFORE handling replay so
+    # the alt-screen repaint we trigger below is captured by this connection's
+    # queue rather than lost before the writer starts.
+    accept_subprotocol = "nexus-auth" if subprotocol_header.startswith("nexus-auth, ") else None
+    try:
+        output_queue = pty_broadcaster.subscribe(session_id)
+    except RuntimeError:
+        # Accept, then close: a close before accept reaches the browser as a bare
+        # 1006, and the client needs this code to stop retrying.
+        await websocket.accept(subprotocol=accept_subprotocol)
+        await websocket.close(code=CLOSE_TOO_MANY_VIEWERS, reason="Too many viewers for this session")
+        return
+    except KeyError:
+        await update_session_status(session_id, SessionStatus.STOPPED)
+        await websocket.close(code=4410, reason="Session process not attached — restart it")
+        return
 
-    # Replay strategy on (re)connect.
-    #
-    # The ring buffer holds raw PTY bytes. For a plain shell (append-only, newline-
-    # scrolled output) replaying that byte window just looks like scrollback and is
-    # safe. But for a full-screen TUI in the alternate screen buffer (Claude Code,
-    # vim, less...) the buffer holds absolute-positioned repaint frames whose
-    # enter-alt-screen sequence has usually been evicted by REPLAY_MAX_BYTES. Writing
-    # those into the client's freshly reset() grid paints stale text that the next
-    # frame only partially overwrites — the "prompt at the top overlaying old
-    # history" symptom, seen most often right after exiting Claude.
-    #
-    # So in alt-screen mode we skip raw replay entirely and instead force the app to
-    # emit one full, coherent repaint by nudging its window size (SIGWINCH). The
-    # client has already reset() its grid on a replay connect, so the repaint lands
-    # on a clean screen. This is size-agnostic and works identically on mobile, where
-    # the client also refits and resizes on attach/activation.
-    replay_requested = websocket.query_params.get("replay", "") == "1"
-    if replay_requested:
-        if pty_broadcaster.is_in_alt_screen(session_id):
-            pty_service.resize(session_id, session.cols, session.rows)
-        else:
-            buffer_data = pty_broadcaster.get_raw_buffer(session_id)
-            if buffer_data:
-                buffer_data = _neutralize_stale_input_modes(buffer_data)
+    # Everything after a successful subscribe runs under this try, so a failure
+    # anywhere (accept, replay send, the live loop) still unsubscribes and
+    # unwinds the connection metrics/registry exactly once.
+    accepted = False
+    try:
+        # Echo `nexus-auth` subprotocol so the browser doesn't reject the handshake
+        await websocket.accept(subprotocol=accept_subprotocol)
+        accepted = True
+        _active_websockets.add(websocket)
+        metrics.ws_connections_total.inc()
+        metrics.ws_connections_active.inc()
+
+        try:
+            await db.execute(
+                "INSERT INTO audit_log (user_id, action, detail, ip_address) VALUES (?, ?, ?, ?)",
+                (user_id, "WS_CONNECT", json.dumps({"session_id": session_id}),
+                 _real_ip(websocket)),
+            )
+        except Exception:
+            logger.warning("Failed to write WS_CONNECT audit log for session %s", session_id[:8])
+
+        # Replay strategy on (re)connect.
+        #
+        # The ring buffer holds raw PTY bytes. For a plain shell (append-only, newline-
+        # scrolled output) replaying that byte window just looks like scrollback and is
+        # safe. But for a full-screen TUI in the alternate screen buffer (Claude Code,
+        # vim, less...) the buffer holds absolute-positioned repaint frames whose
+        # enter-alt-screen sequence has usually been evicted by REPLAY_MAX_BYTES. Writing
+        # those into the client's freshly reset() grid paints stale text that the next
+        # frame only partially overwrites — the "prompt at the top overlaying old
+        # history" symptom, seen most often right after exiting Claude.
+        #
+        # So in alt-screen mode we skip raw replay entirely and instead force the app to
+        # emit one full, coherent repaint by nudging its window size (SIGWINCH). The
+        # client has already reset() its grid on a replay connect, so the repaint lands
+        # on a clean screen. This is size-agnostic and works identically on mobile, where
+        # the client also refits and resizes on attach/activation.
+        replay_requested = websocket.query_params.get("replay", "") == "1"
+        if replay_requested:
+            if pty_broadcaster.is_in_alt_screen(session_id):
+                pty_service.resize(session_id, session.cols, session.rows)
+            else:
+                buffer_data = pty_broadcaster.get_raw_buffer(session_id)
+                if buffer_data:
+                    buffer_data = _neutralize_stale_input_modes(buffer_data)
+                    await websocket.send_text(json.dumps({
+                        "type": "output",
+                        "data": base64.b64encode(buffer_data).decode(),
+                    }))
+        loop = asyncio.get_event_loop()
+        last_pong = loop.time()
+
+        # ── WS writer: output_queue → browser ───────────────────────────────────
+        async def _ws_writer():
+            while True:
+                chunk = await output_queue.get()
+                if chunk is pty_broadcaster.SHUTDOWN:
+                    # Leave the row RUNNING: startup turns it into RECOVERY_PENDING
+                    # and the client's reconnect after the restart recovers it.
+                    await websocket.close(code=CLOSE_SERVER_RESTART, reason="Server restarting")
+                    break
+                if chunk is pty_broadcaster.DETACHED:
+                    # Don't touch the session row: a restart may already have
+                    # marked it RUNNING on a new process.
+                    await websocket.close(code=CLOSE_DETACHED, reason="Session process replaced or ended")
+                    break
+                if chunk is None:
+                    await websocket.send_text(json.dumps({
+                        "type": "session_dead",
+                        "reason": "Process exited",
+                    }))
+                    await update_session_status(session_id, SessionStatus.STOPPED)
+                    break
                 await websocket.send_text(json.dumps({
                     "type": "output",
-                    "data": base64.b64encode(buffer_data).decode(),
+                    "data": base64.b64encode(chunk).decode(),
                 }))
-    loop = asyncio.get_event_loop()
-    last_pong = loop.time()
+                await mark_active(session_id)
 
-    # ── WS writer: output_queue → browser ───────────────────────────────────
-    async def _ws_writer():
-        while True:
-            chunk = await output_queue.get()
-            if chunk is pty_broadcaster.DETACHED:
-                # Don't touch the session row: a restart may already have
-                # marked it RUNNING on a new process.
-                await websocket.close(code=CLOSE_DETACHED, reason="Session process replaced or ended")
-                break
-            if chunk is None:
-                await websocket.send_text(json.dumps({
-                    "type": "session_dead",
-                    "reason": "Process exited",
-                }))
-                await update_session_status(session_id, SessionStatus.STOPPED)
-                break
-            await websocket.send_text(json.dumps({
-                "type": "output",
-                "data": base64.b64encode(chunk).decode(),
-            }))
-            await mark_active(session_id)
-
-    # ── WS reader: browser → PTY ─────────────────────────────────────────────
-    async def _ws_reader():
-        nonlocal last_pong
-        try:
-            async for raw_msg in websocket.iter_text():
-                try:
-                    frame = json.loads(raw_msg)
-                except json.JSONDecodeError:
-                    continue
-
-                ftype = frame.get("type")
-
-                if ftype == "input":
-                    data = frame.get("data", "")
-                    if not data:
-                        continue
-                    if not await rate_limiter.allow(session_id, len(data)):
-                        # Never drop input silently — the user sees nothing
-                        # happen and assumes paste is broken.
-                        await websocket.send_text(json.dumps({
-                            "type": "error",
-                            "message": f"Input of {len(data):,} chars was not sent (too large or too fast)",
-                        }))
-                        continue
-                    encoded = data.encode()
-                    # write_session refuses if this fd no longer belongs to the
-                    # session (killed/restarted since we attached) — the number
-                    # may already be reused by an unrelated file.
-                    written = await loop.run_in_executor(
-                        None, pty_service.write_session, session_id, master_fd, encoded,
-                    )
-                    if not written:
-                        await websocket.close(code=CLOSE_DETACHED, reason="Session process replaced or ended")
-                        return
-
-                elif ftype == "resize":
+        # ── WS reader: browser → PTY ─────────────────────────────────────────────
+        async def _ws_reader():
+            nonlocal last_pong
+            try:
+                async for raw_msg in websocket.iter_text():
                     try:
-                        cols = max(20, min(500, int(frame.get("cols", session.cols))))
-                        rows = max(5, min(200, int(frame.get("rows", session.rows))))
-                    except (ValueError, TypeError):
+                        frame = json.loads(raw_msg)
+                    except json.JSONDecodeError:
                         continue
-                    pty_service.resize(session_id, cols, rows)
 
-                elif ftype == "ping":
-                    last_pong = loop.time()
-                    await websocket.send_text(json.dumps({"type": "pong"}))
+                    ftype = frame.get("type")
 
-        except WebSocketDisconnect:
-            pass
+                    if ftype == "input":
+                        data = frame.get("data", "")
+                        if not data:
+                            continue
+                        if not await rate_limiter.allow(session_id, len(data)):
+                            # Never drop input silently — the user sees nothing
+                            # happen and assumes paste is broken.
+                            await websocket.send_text(json.dumps({
+                                "type": "error",
+                                "message": f"Input of {len(data):,} chars was not sent (too large or too fast)",
+                            }))
+                            continue
+                        encoded = data.encode()
+                        # write_session refuses if this fd no longer belongs to the
+                        # session (killed/restarted since we attached) — the number
+                        # may already be reused by an unrelated file.
+                        written = await loop.run_in_executor(
+                            None, pty_service.write_session, session_id, master_fd, encoded,
+                        )
+                        if not written:
+                            await websocket.close(code=CLOSE_DETACHED, reason="Session process replaced or ended")
+                            return
 
-    async def _ping_monitor():
-        while True:
-            await asyncio.sleep(PING_INTERVAL)
-            if loop.time() - last_pong > PONG_TIMEOUT:
-                logger.info("Session %s ping timeout", session_id[:8])
-                await websocket.close(code=4000, reason="Ping timeout")
-                break
+                    elif ftype == "resize":
+                        try:
+                            cols = max(20, min(500, int(frame.get("cols", session.cols))))
+                            rows = max(5, min(200, int(frame.get("rows", session.rows))))
+                        except (ValueError, TypeError):
+                            continue
+                        pty_service.resize(session_id, cols, rows)
 
-    writer_task = asyncio.create_task(_ws_writer(), name="ws_writer")
-    ws_reader_task = asyncio.create_task(_ws_reader(), name="ws_reader")
-    ping_task = asyncio.create_task(_ping_monitor(), name="ping_monitor")
+                    elif ftype == "ping":
+                        last_pong = loop.time()
+                        await websocket.send_text(json.dumps({"type": "pong"}))
 
-    try:
+            except WebSocketDisconnect:
+                pass
+
+        async def _ping_monitor():
+            while True:
+                await asyncio.sleep(PING_INTERVAL)
+                if loop.time() - last_pong > PONG_TIMEOUT:
+                    logger.info("Session %s ping timeout", session_id[:8])
+                    await websocket.close(code=4000, reason="Ping timeout")
+                    break
+
+        writer_task = asyncio.create_task(_ws_writer(), name="ws_writer")
+        ws_reader_task = asyncio.create_task(_ws_reader(), name="ws_reader")
+        ping_task = asyncio.create_task(_ping_monitor(), name="ping_monitor")
+
         done, pending = await asyncio.wait(
             [writer_task, ws_reader_task, ping_task],
             return_when=asyncio.FIRST_COMPLETED,
@@ -300,16 +327,17 @@ async def terminal_ws(websocket: WebSocket, session_id: str):
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
     finally:
-        _active_websockets.discard(websocket)
-        metrics.ws_connections_active.dec()
         pty_broadcaster.unsubscribe(session_id, output_queue)
-        rate_limiter.remove(session_id)
-        try:
-            await db.execute(
-                "INSERT INTO audit_log (user_id, action, detail, ip_address) VALUES (?, ?, ?, ?)",
-                (user_id, "WS_DISCONNECT", json.dumps({"session_id": session_id}),
-                 _real_ip(websocket)),
-            )
-        except Exception:
-            logger.warning("Failed to write WS_DISCONNECT audit log for session %s", session_id[:8])
-        logger.info("WS disconnected: session %s", session_id[:8])
+        if accepted:
+            _active_websockets.discard(websocket)
+            metrics.ws_connections_active.dec()
+            rate_limiter.remove(session_id)
+            try:
+                await db.execute(
+                    "INSERT INTO audit_log (user_id, action, detail, ip_address) VALUES (?, ?, ?, ?)",
+                    (user_id, "WS_DISCONNECT", json.dumps({"session_id": session_id}),
+                     _real_ip(websocket)),
+                )
+            except Exception:
+                logger.warning("Failed to write WS_DISCONNECT audit log for session %s", session_id[:8])
+            logger.info("WS disconnected: session %s", session_id[:8])

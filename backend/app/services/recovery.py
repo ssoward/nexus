@@ -19,6 +19,11 @@ RECOVERY_FILE = os.path.join(RECOVERY_DIR, "recovery.enc")
 _LEGACY_PLAINTEXT_FILE = os.path.join(RECOVERY_DIR, "recovery.json")
 _CONTEXT = "recovery"
 
+# Recovery data consumed at startup. Sessions are re-spawned lazily on their
+# first reattach, which may be long after startup, so the data is held here
+# rather than re-read from disk each time.
+_consumed: dict | None = None
+
 
 def save_recovery() -> None:
     """Serialize ring buffers + metadata before shutdown, encrypted at rest."""
@@ -61,6 +66,25 @@ def load_recovery(ttl_hours: int) -> dict | None:
     except Exception as e:
         logger.warning("Failed to load recovery file: %s", e)
         return None
+
+
+def consume_recovery(ttl_hours: int) -> dict | None:
+    """Load the recovery file into memory and delete it (startup only).
+
+    The file is a snapshot of ONE graceful shutdown. Leaving it on disk meant a
+    later crash or `kill -9` (which writes no new snapshot) found it again within
+    the TTL and "recovered" sessions with long-stale scrollback. After this call
+    it exists only in memory, for get_recovery_data().
+    """
+    global _consumed
+    _consumed = load_recovery(ttl_hours)
+    remove_recovery_file()
+    return _consumed
+
+
+def get_recovery_data() -> dict:
+    """Recovery data consumed at startup ({} if there was none)."""
+    return _consumed or {}
 
 
 def remove_recovery_file() -> None:

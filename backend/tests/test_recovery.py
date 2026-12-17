@@ -74,3 +74,27 @@ def test_load_expired_file_returns_none(tmp_path, monkeypatch):
     # A 0-hour TTL makes any saved file immediately stale
     assert recovery.load_recovery(ttl_hours=0) is None
     assert not (tmp_path / "recovery.enc").exists()  # stale file is removed
+
+
+def test_consume_recovery_deletes_file_and_keeps_data_in_memory(tmp_path, monkeypatch):
+    """A recovery snapshot is used once: a later crash must not find it again."""
+    monkeypatch.setattr(recovery, "RECOVERY_DIR", str(tmp_path))
+    monkeypatch.setattr(recovery, "RECOVERY_FILE", str(tmp_path / "recovery.enc"))
+    monkeypatch.setattr(recovery, "_LEGACY_PLAINTEXT_FILE", str(tmp_path / "recovery.json"))
+    monkeypatch.setattr(recovery, "_consumed", None)
+    monkeypatch.setattr(pty_broadcaster, "_sessions", {"sess-9": _make_state([b"hello\n"])})
+    recovery.save_recovery()
+
+    data = recovery.consume_recovery(ttl_hours=24)
+    assert "sess-9" in data["sessions"]
+    assert not (tmp_path / "recovery.enc").exists()
+    # Lazy reattach later still gets the data
+    assert "sess-9" in recovery.get_recovery_data()["sessions"]
+    # And a second startup (e.g. after a crash) finds nothing to recover
+    assert recovery.consume_recovery(ttl_hours=24) is None
+    assert recovery.get_recovery_data() == {}
+
+
+def test_get_recovery_data_empty_when_nothing_consumed(monkeypatch):
+    monkeypatch.setattr(recovery, "_consumed", None)
+    assert recovery.get_recovery_data() == {}

@@ -67,13 +67,15 @@ class TestSubscription:
         assert q not in bc._sessions[sid].subscribers
         _fresh(sid)
 
-    def test_broadcast_shutdown_signals_none(self):
+    def test_broadcast_shutdown_signals_shutdown(self):
+        # SHUTDOWN, not None: None means "process exited" and would mark the
+        # session STOPPED, excluding it from recovery after the restart.
         sid = "sub-shutdown"
         _fresh(sid)
         bc.register(sid, -1)
         q = bc.subscribe(sid)
         bc.broadcast_shutdown()
-        assert q.get_nowait() is None
+        assert q.get_nowait() is bc.SHUTDOWN
         _fresh(sid)
 
 
@@ -220,3 +222,19 @@ class TestUnregisterDetachesSubscribers:
 
     async def test_unregister_unknown_is_noop(self):
         bc.unregister("never-registered")
+
+
+class TestShutdownSentinel:
+    async def test_broadcast_shutdown_sends_shutdown_not_eof(self):
+        """None would make the socket mark the session STOPPED and lose recovery."""
+        sid = "shutdown-sentinel"
+        _fresh(sid)
+        bc.register(sid, -1)
+        q = bc.subscribe(sid)
+        for _ in range(bc.OUTPUT_QUEUE_MAX):
+            q.put_nowait(b"x")
+        bc.broadcast_shutdown()
+        items = [q.get_nowait() for _ in range(q.qsize())]
+        assert items[-1] is bc.SHUTDOWN
+        assert None not in items
+        _fresh(sid)

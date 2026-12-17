@@ -91,8 +91,8 @@ async def lifespan(app: FastAPI):
 
     recovery_mode = s.recovery_enabled
     if recovery_mode:
-        from app.services.recovery import load_recovery
-        if load_recovery(s.recovery_ttl_hours) is not None:
+        from app.services.recovery import consume_recovery
+        if consume_recovery(s.recovery_ttl_hours) is not None:
             logger.info("Recovery file found — marking sessions as RECOVERY_PENDING")
         else:
             recovery_mode = False
@@ -126,7 +126,9 @@ async def lifespan(app: FastAPI):
     # 2. Close all WebSocket connections
     for ws_conn in ws.get_active_websockets():
         try:
-            await ws_conn.close(code=1001, reason="Server shutting down")
+            # 1012 "service restart": the client retries with a longer budget and
+            # the session is recovered on reattach (see broadcast_shutdown).
+            await ws_conn.close(code=1012, reason="Server restarting")
         except Exception:
             pass
 

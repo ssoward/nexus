@@ -13,10 +13,12 @@ unsubscribe()    called on WebSocket disconnect — removes the queue
 unregister()     called by pty_service.kill() — cancels the task, wakes every
                  subscriber with DETACHED and cleans up
 
-Queue items: bytes (output), None (the process exited on its own), or DETACHED
+Queue items: bytes (output), None (the process exited on its own), DETACHED
 (the session was killed / restarted / deleted by the backend — the socket must
 let go of it without recording the session as stopped, because a restart may
-already have put a new process under the same session id).
+already have put a new process under the same session id), or SHUTDOWN (the
+backend is stopping; the session stays RUNNING in the DB so startup can mark it
+RECOVERY_PENDING and the client's reconnect recovers it).
 """
 import asyncio
 import errno
@@ -59,8 +61,9 @@ class _State:
 
 _sessions: dict[str, _State] = {}
 
-# Sentinel put on subscriber queues by unregister(). Distinct from None (EOF).
-DETACHED = object()
+# Sentinels put on subscriber queues. Distinct from None (EOF).
+DETACHED = object()   # by unregister(): session killed/restarted/deleted
+SHUTDOWN = object()   # by broadcast_shutdown(): backend stopping
 
 
 def _put_final(q: asyncio.Queue, item) -> None:
@@ -134,11 +137,15 @@ def unsubscribe(session_id: str, q: asyncio.Queue) -> None:
 
 
 def broadcast_shutdown() -> None:
-    """Signal all subscribers that their sessions are shutting down."""
+    """Signal all subscribers that the backend is shutting down.
+
+    Uses SHUTDOWN, not None: None makes the socket record "Process exited" and
+    mark the session STOPPED, which would exclude it from recovery on restart.
+    """
     for session_id, state in _sessions.items():
         state.closed = True
         for q in list(state.subscribers):
-            _put_final(q, None)
+            _put_final(q, SHUTDOWN)
         state.subscribers.clear()
 
 

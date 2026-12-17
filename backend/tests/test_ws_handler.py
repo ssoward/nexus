@@ -285,3 +285,67 @@ class TestDetach:
         await asyncio.wait_for(terminal_ws(wsk, VALID_SID), timeout=5)
         assert wsk.closed[0] == ws_module.CLOSE_DETACHED
         assert not any('"pong"' in s for s in wsk.sent)  # stopped reading after the refusal
+
+
+class TestShutdownAndViewerCap:
+    async def test_shutdown_closes_1012_and_keeps_session_running(self, setup_db, test_user, monkeypatch):
+        await _insert_session(setup_db, test_user["id"])
+        token = await _issue_token(setup_db, test_user["id"])
+        monkeypatch.setattr(ws_module.pty_service, "get_fd", lambda sid: 7)
+        q = asyncio.Queue()
+        q.put_nowait(ws_module.pty_broadcaster.SHUTDOWN)
+        monkeypatch.setattr(ws_module.pty_broadcaster, "subscribe", lambda sid: q)
+        monkeypatch.setattr(ws_module.pty_broadcaster, "unsubscribe", lambda sid, q: None)
+
+        wsk = FakeWebSocket(headers=_proto_headers(token), hang_after=True)
+        await asyncio.wait_for(terminal_ws(wsk, VALID_SID), timeout=5)
+
+        assert wsk.closed[0] == 1012
+        assert not any('"session_dead"' in s for s in wsk.sent)
+        row = await setup_db.fetchone("SELECT status FROM sessions WHERE id = ?", (VALID_SID,))
+        # Still RUNNING, so startup marks it RECOVERY_PENDING
+        assert row["status"] == SessionStatus.RUNNING.value
+
+    async def test_viewer_over_cap_is_refused_without_leaking(self, setup_db, test_user, monkeypatch):
+        await _insert_session(setup_db, test_user["id"])
+        token = await _issue_token(setup_db, test_user["id"])
+        monkeypatch.setattr(ws_module.pty_service, "get_fd", lambda sid: 7)
+
+        def full(sid):
+            raise RuntimeError("Maximum concurrent viewers reached")
+        unsubscribed = []
+        monkeypatch.setattr(ws_module.pty_broadcaster, "subscribe", full)
+        monkeypatch.setattr(ws_module.pty_broadcaster, "unsubscribe", lambda sid, q: unsubscribed.append(q))
+        before_active = len(ws_module._active_websockets)
+        before_gauge = ws_module.metrics.ws_connections_active.value
+
+        wsk = FakeWebSocket(headers=_proto_headers(token))
+        await asyncio.wait_for(terminal_ws(wsk, VALID_SID), timeout=5)
+
+        assert wsk.closed[0] == ws_module.CLOSE_TOO_MANY_VIEWERS
+        assert len(ws_module._active_websockets) == before_active
+        assert ws_module.metrics.ws_connections_active.value == before_gauge
+        assert unsubscribed == []  # never subscribed, nothing to undo
+
+    async def test_failure_after_subscribe_still_unsubscribes(self, setup_db, test_user, monkeypatch):
+        await _insert_session(setup_db, test_user["id"])
+        token = await _issue_token(setup_db, test_user["id"])
+        monkeypatch.setattr(ws_module.pty_service, "get_fd", lambda sid: 7)
+        q = asyncio.Queue()
+        unsubscribed = []
+        monkeypatch.setattr(ws_module.pty_broadcaster, "subscribe", lambda sid: q)
+        monkeypatch.setattr(ws_module.pty_broadcaster, "unsubscribe", lambda sid, qq: unsubscribed.append(qq))
+        monkeypatch.setattr(ws_module.pty_broadcaster, "get_raw_buffer", lambda sid: b"scrollback")
+
+        class DiesOnSend(FakeWebSocket):
+            async def send_text(self, data):
+                raise RuntimeError("client vanished mid-replay")
+
+        before_active = len(ws_module._active_websockets)
+        before_gauge = ws_module.metrics.ws_connections_active.value
+        wsk = DiesOnSend(headers=_proto_headers(token), query_params={"replay": "1"})
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(terminal_ws(wsk, VALID_SID), timeout=5)
+        assert unsubscribed == [q]
+        assert len(ws_module._active_websockets) == before_active
+        assert ws_module.metrics.ws_connections_active.value == before_gauge
