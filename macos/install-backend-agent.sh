@@ -36,9 +36,10 @@ launchctl enable "gui/$UID_NUM/com.nexus.backend"
 
 # This agent supervises only uvicorn. If Caddy runs in colima, nothing restarts
 # colima/Caddy after a reboot unless the edge agent is installed too.
-if command -v colima >/dev/null 2>&1 && [[ ! -f "$LA_DIR/com.nexus.edge.plist" ]]; then
-  echo "NOTE: colima is installed but the edge supervisor is not — after a reboot"
-  echo "      Caddy stays down until colima is started. Run: bash macos/install-edge-agent.sh"
+if { command -v colima >/dev/null 2>&1 || [[ -d /Applications/Docker.app ]]; } \
+   && [[ ! -f "$LA_DIR/com.nexus.edge.plist" ]]; then
+  echo "NOTE: the edge supervisor is not installed — if colima / Docker Desktop stops"
+  echo "      (reboot, crash, quit), Caddy stays down. Run: bash macos/install-edge-agent.sh"
 fi
 
 echo "com.nexus.backend bootstrapped. Verify:"

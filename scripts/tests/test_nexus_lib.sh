@@ -92,6 +92,27 @@ assert_eq "serve --bg --tcp=443 --proxy-protocol=2 tcp://localhost:8443" "$(cat 
 ensure_tailscale_route; assert_eq "0" "$?" "old tailscale: existing plain route kept"
 TS_APPLY_RC=0
 
+# ── ensure_docker picks the runtime: Docker Desktop when colima is absent ────
+cat > "$MOCKBIN/open" <<'EOF'
+#!/usr/bin/env bash
+echo "open $*" >> "$TS_CALLS"
+EOF
+chmod +x "$MOCKBIN/open"
+COLIMA_BIN_SAVED="$COLIMA_BIN"
+COLIMA_BIN=""
+PATH_SAVED="$PATH"; PATH="$MOCKBIN:$PATH"
+DOCKER_DESKTOP_APP="$MOCKBIN"   # any existing dir stands in for Docker.app
+export DOCKER_RC
+
+: > "$TS_CALLS"; DOCKER_RC=0
+ensure_docker; assert_eq "0" "$?" "Docker Desktop host: daemon already up"
+assert_eq "" "$(cat "$TS_CALLS")" "Docker Desktop not relaunched when its daemon is up"
+
+DOCKER_DESKTOP_APP="$MOCKBIN/does-not-exist"; DOCKER_RC=1
+ensure_docker 2>/dev/null; assert_eq "1" "$?" "no colima and no Docker Desktop: fails"
+
+COLIMA_BIN="$COLIMA_BIN_SAVED"; PATH="$PATH_SAVED"; DOCKER_RC=0
+
 # ── LaunchAgent plist templates must set PATH ────────────────────────────────
 # The menu bar app probes `colima status`, which does a PATH lookup for its
 # limactl/docker dependencies. If the menubar agent's PATH lacks /opt/homebrew/bin

@@ -433,7 +433,7 @@ bash macos/install-backend-agent.sh
 
 This renders and bootstraps `com.nexus.backend` (running `scripts/nexus-backend.sh`, which sources `.env`, sets `CONFIG_PATH`, and execs uvicorn on `127.0.0.1:8000`). It boots out any prior copy and kills a stray hand-launched uvicorn first so the port is handed cleanly to the supervised process. Logs: `~/.nexus/logs/backend.{out,err}.log`. Verify with `launchctl print gui/$(id -u)/com.nexus.backend | grep -i state` and `curl -fsS http://127.0.0.1:8000/api/health`. Do **not** run this alongside the full `com.nexus.stack` agent — both bind `:8000`.
 
-#### Edge supervisor (colima + Caddy + tailscale route)
+#### Edge supervisor (colima or Docker Desktop + Caddy + tailscale route)
 
 `com.nexus.backend` keeps only uvicorn alive. If Caddy runs in **colima**, nothing restarts colima after a reboot, so Caddy stays down while the persisted `tailscale serve` route keeps forwarding `:443` into a dead port — browsers see a TLS reset ("connection reset by peer"). Install the edge supervisor alongside the backend agent:
 
@@ -442,7 +442,7 @@ brew install docker                 # colima's boot-time dependency check needs 
 bash macos/install-edge-agent.sh
 ```
 
-It renders `scripts/nexus-paths.sh` and bootstraps `com.nexus.edge`, which runs `scripts/nexus-edge.sh` at login and every 60 s. Each pass, idempotently: starts colima if it is down (waiting a pass if colima is already starting, e.g. under `brew services`), starts Caddy if its container is gone or restarts it if it is up but not answering TLS on `CADDY_HOST_PORT`, and (re)applies the `tailscale serve` route — switching it to PROXY protocol only once Caddy accepts a PROXY header. It logs only what it fixes, to `~/.nexus/logs/edge.err.log`. Verify with `launchctl print gui/$(id -u)/com.nexus.edge | grep -E 'state|last exit'`. `install-backend-agent.sh` prints a reminder if colima is installed but the edge agent is not, and `macos/uninstall.sh` removes all four agents (`stack`, `menubar`, `backend`, `edge`).
+It renders `scripts/nexus-paths.sh` and bootstraps `com.nexus.edge`, which runs `scripts/nexus-edge.sh` at login and every 60 s. Each pass, idempotently: starts the container runtime if it is down — colima if installed (waiting a pass if colima is already starting, e.g. under `brew services`), otherwise Docker Desktop (`open -a Docker`, then waits for the daemon; Docker Desktop does not relaunch itself after it quits or crashes) — starts Caddy if its container is gone or restarts it if it is up but not answering TLS on `CADDY_HOST_PORT`, and (re)applies the `tailscale serve` route — switching it to PROXY protocol only once Caddy accepts a PROXY header. It logs only what it fixes, to `~/.nexus/logs/edge.err.log`. Verify with `launchctl print gui/$(id -u)/com.nexus.edge | grep -E 'state|last exit'`. `install-backend-agent.sh` prints a reminder if colima is installed but the edge agent is not, and `macos/uninstall.sh` removes all four agents (`stack`, `menubar`, `backend`, `edge`).
 
 > **Reboot resilience note:** `com.nexus.backend`'s `KeepAlive`/`RunAtLoad` only covers uvicorn — the independently-run Caddy container is Docker Desktop's responsibility, and Docker Desktop does **not** start at login by default. Enable **Docker Desktop → Settings → General → "Start Docker Desktop when you sign in"** (or check the `AutoStart` key in `~/Library/Group Containers/group.com.docker/settings-store.json`), otherwise a reboot leaves the backend healthy but unreachable — Caddy simply never comes back.
 

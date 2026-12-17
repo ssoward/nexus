@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One self-healing pass over the network edge: colima → Caddy → tailscale route.
+# One self-healing pass over the network edge: container runtime (colima or
+# Docker Desktop) → Caddy → tailscale route.
 # Run every 60 s by the com.nexus.edge LaunchAgent (macos/install-edge-agent.sh).
 # Idempotent, and silent when everything is healthy — it only logs what it fixes.
 #
@@ -23,7 +24,7 @@ source "$HERE/nexus-lib.sh"
 
 cd "$REPO_ROOT" || { log "ERROR: cannot cd to $REPO_ROOT"; exit 1; }
 
-if ! colima_running; then
+if [[ -n "${COLIMA_BIN:-}" && -x "$COLIMA_BIN" ]] && ! colima_running; then
   # colima may be mid-start — at boot from its own launchd service
   # (`brew services start colima` runs `colima start -f`) or from a previous
   # pass. A second concurrent `colima start` fights over the VM; wait a pass.
@@ -32,7 +33,7 @@ if ! colima_running; then
     exit 0
   fi
 fi
-ensure_colima || { log "colima not ready"; exit 1; }
+ensure_docker || { log "container runtime not ready"; exit 1; }
 ensure_caddy  || exit 1
 if [[ "${CADDY_BIND:-127.0.0.1}" == "127.0.0.1" ]]; then
   ensure_tailscale_route || { log "WARN: tailscale route failed"; exit 1; }

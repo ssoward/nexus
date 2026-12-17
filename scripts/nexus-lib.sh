@@ -68,6 +68,32 @@ ensure_colima() {
   return 1
 }
 
+# Docker Desktop hosts (no colima): the daemon lives in the GUI app, which does
+# not restart itself if it quits. `open -a` returns long before the socket
+# accepts connections, so wait (bounded).
+DOCKER_DESKTOP_APP="${DOCKER_DESKTOP_APP:-/Applications/Docker.app}"
+ensure_docker_desktop() {
+  "$DOCKER_BIN" info >/dev/null 2>&1 && return 0
+  [[ -d "$DOCKER_DESKTOP_APP" ]] || { log "ERROR: no colima and no Docker Desktop at $DOCKER_DESKTOP_APP"; return 1; }
+  log "starting Docker Desktop"
+  open -a "$DOCKER_DESKTOP_APP" || return 1
+  for _ in $(seq 1 45); do
+    "$DOCKER_BIN" info >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  log "ERROR: Docker Desktop did not become ready"
+  return 1
+}
+
+# Whichever container runtime this host uses: colima if installed, else Docker Desktop.
+ensure_docker() {
+  if [[ -n "${COLIMA_BIN:-}" && -x "$COLIMA_BIN" ]]; then
+    ensure_colima
+  else
+    ensure_docker_desktop
+  fi
+}
+
 ensure_caddy() {
   if caddy_running; then
     caddy_answering && return 0

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install the edge supervisor LaunchAgent (com.nexus.edge): every 60 s it makes
-# sure colima is up, Caddy is running AND answering, and the tailscale serve
+# sure the container runtime is up (colima if installed, else Docker Desktop), Caddy is running AND answering, and the tailscale serve
 # route exists (with PROXY protocol once Caddy accepts it). Pair it with
 # install-backend-agent.sh on hosts that run Caddy in colima. Also useful with
 # the full com.nexus.stack agent, which only checks the edge once, at load.
@@ -13,11 +13,13 @@ LA_DIR="$HOME/Library/LaunchAgents"
 UID_NUM="$(id -u)"
 mkdir -p "$LA_DIR" "$HOME/.nexus/logs"
 
-COLIMA_BIN="$(command -v colima || echo /opt/homebrew/bin/colima)"
+COLIMA_BIN="$(command -v colima || true)"   # empty: Docker Desktop host
 DOCKER_BIN="$(command -v docker || echo /Applications/Docker.app/Contents/Resources/bin/docker)"
 TAILSCALE_BIN="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 [[ -x "$TAILSCALE_BIN" ]] || TAILSCALE_BIN="$(command -v tailscale || true)"
-[[ -x "$COLIMA_BIN" ]] || { echo "ERROR: colima not found" >&2; exit 1; }
+if [[ -z "$COLIMA_BIN" && ! -d /Applications/Docker.app ]]; then
+  echo "ERROR: neither colima nor Docker Desktop found" >&2; exit 1
+fi
 [[ -x "$DOCKER_BIN" ]] || { echo "ERROR: docker CLI not found (brew install docker)" >&2; exit 1; }
 [[ -n "$TAILSCALE_BIN" ]] || echo "WARNING: tailscale not found; the route check will fail" >&2
 
