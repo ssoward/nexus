@@ -190,3 +190,33 @@ class TestReaderLoop:
                     except OSError:
                         pass
             _fresh(sid)
+
+
+class TestUnregisterDetachesSubscribers:
+    """A killed/restarted/deleted session must wake every open socket, or the
+    socket keeps typing into an fd the backend has already given up."""
+
+    async def test_unregister_wakes_subscribers_with_detached(self):
+        sid = "detach-basic"
+        _fresh(sid)
+        bc.register(sid, -1)
+        q1, q2 = bc.subscribe(sid), bc.subscribe(sid)
+        bc.unregister(sid)
+        assert q1.get_nowait() is bc.DETACHED
+        assert q2.get_nowait() is bc.DETACHED
+        assert sid not in bc._sessions
+
+    async def test_detached_delivered_even_when_queue_full(self):
+        sid = "detach-full"
+        _fresh(sid)
+        bc.register(sid, -1)
+        q = bc.subscribe(sid)
+        for _ in range(bc.OUTPUT_QUEUE_MAX):
+            q.put_nowait(b"x")
+        assert q.full()
+        bc.unregister(sid)
+        items = [q.get_nowait() for _ in range(q.qsize())]
+        assert items[-1] is bc.DETACHED
+
+    async def test_unregister_unknown_is_noop(self):
+        bc.unregister("never-registered")

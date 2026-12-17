@@ -104,7 +104,7 @@ class TestSessionInput:
         sid = await _insert_session(setup_db, user["id"])
         with (
             patch("app.services.pty_service.get_fd", return_value=7),
-            patch("app.services.pty_service.write_all") as mock_write,
+            patch("app.services.pty_service.write_session", return_value=True) as mock_write,
         ):
             r = await ac.post(
                 f"/api/orchestration/sessions/{sid}/input",
@@ -112,7 +112,7 @@ class TestSessionInput:
             )
         assert r.status_code == 200
         mock_write.assert_called_once()
-        assert mock_write.call_args[0][1] == b"echo hi\n"
+        assert mock_write.call_args[0][2] == b"echo hi\n"
 
     async def test_input_pty_gone_returns_410(self, auth_client, setup_db):
         ac, user = auth_client

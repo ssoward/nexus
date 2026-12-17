@@ -171,3 +171,86 @@ class TestChildEnvAllowlist:
         monkeypatch.setattr(get_settings(), "session_pass_env", ["JWT_SECRET"])
         env = self._spawn_and_capture({"JWT_SECRET": "leak-me"})
         assert "JWT_SECRET" not in env
+
+
+class TestWriteAfterKill:
+    """After kill() the master fd number is released and can be handed to any
+    other file — input for the old session must never reach it."""
+
+    def teardown_method(self):
+        for sid in list(pty_service._active):
+            pty_service.kill(sid)
+
+    def test_write_session_writes_while_attached(self):
+        sid = "test-ws-attached"
+        pty_service.spawn(sid, ["cat"], {}, 80, 24)
+        fd = pty_service.get_fd(sid)
+        assert pty_service.write_session(sid, fd, b"hi\n") is True
+
+    def test_write_session_refused_after_kill(self, monkeypatch):
+        sid = "test-ws-killed"
+        pty_service.spawn(sid, ["cat"], {}, 80, 24)
+        fd = pty_service.get_fd(sid)
+        pty_service.kill(sid)
+        calls = []
+        monkeypatch.setattr(pty_service, "write_all", lambda f, d: calls.append(f))
+        assert pty_service.write_session(sid, fd, b"rm -rf ~\n") is False
+        assert calls == []
+
+    def test_write_session_refused_for_stale_fd_after_restart(self, monkeypatch):
+        sid = "test-ws-restart"
+        pty_service.spawn(sid, ["cat"], {}, 80, 24)
+        old_fd = pty_service.get_fd(sid)
+        pty_service._active[sid]["master_fd"] = old_fd + 1000  # simulate respawn onto another fd
+        calls = []
+        monkeypatch.setattr(pty_service, "write_all", lambda f, d: calls.append(f))
+        try:
+            assert pty_service.write_session(sid, old_fd, b"x") is False
+            assert calls == []
+        finally:
+            pty_service._active[sid]["master_fd"] = old_fd
+
+    def test_write_session_unknown_session(self):
+        assert pty_service.write_session("nope", 7, b"x") is False
+
+    def test_fd_close_waits_for_in_flight_write(self):
+        """The fd must not be closed (and so freed for reuse) under a write."""
+        import threading
+        import time
+        sid = "test-close-waits"
+        pty_service.spawn(sid, ["cat"], {}, 80, 24)
+        s = pty_service._active[sid]
+        closed_at = []
+        orig_close = os.close
+
+        def tracking_close(fd):
+            if fd == s["master_fd"]:
+                closed_at.append(time.monotonic())
+            orig_close(fd)
+
+        s["lock"].acquire()  # stand-in for a write in progress
+        try:
+            import unittest.mock as um
+            with um.patch.object(pty_service.os, "close", tracking_close):
+                t = threading.Thread(target=pty_service._close_master, args=(s,))
+                t.start()
+                time.sleep(0.2)
+                assert closed_at == []  # blocked behind the "write"
+                released = time.monotonic()
+                s["lock"].release()
+                t.join(2)
+            assert closed_at and closed_at[0] >= released
+        finally:
+            if s["lock"].locked():
+                s["lock"].release()
+
+    def test_kill_eventually_closes_fd(self):
+        import time
+        sid = "test-kill-closes"
+        pty_service.spawn(sid, ["cat"], {}, 80, 24)
+        s = pty_service._active[sid]
+        pty_service.kill(sid)
+        deadline = time.monotonic() + 6
+        while not s.get("fd_closed") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert s.get("fd_closed") is True

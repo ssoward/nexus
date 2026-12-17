@@ -72,8 +72,27 @@ def _set_winsize(fd: int, rows: int, cols: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
 
 
-def _kill_with_sigkill(pid: int, proc: subprocess.Popen) -> None:
-    """Background thread: sends SIGKILL if process survives 3 s after SIGTERM."""
+def _close_master(s: dict) -> None:
+    """Close a session's master fd once no write to it is in flight.
+
+    Holding the session's write lock means a concurrent write_session() has
+    either finished or will see `closed` and back off — so a write can never
+    land on the fd number after the kernel hands it to something else (another
+    session's PTY, the SQLite file, a socket).
+    """
+    with s["lock"]:
+        if s.get("fd_closed"):
+            return
+        s["fd_closed"] = True
+        try:
+            os.close(s["master_fd"])
+        except OSError:
+            pass
+
+
+def _kill_with_sigkill(pid: int, proc: subprocess.Popen, s: Optional[dict] = None) -> None:
+    """Background thread: sends SIGKILL if process survives 3 s after SIGTERM,
+    then closes the master fd (if given) once the process is gone."""
     try:
         proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
@@ -90,6 +109,10 @@ def _kill_with_sigkill(pid: int, proc: subprocess.Popen) -> None:
         os.waitpid(pid, os.WNOHANG)
     except (ChildProcessError, OSError):
         pass
+    # Closed only now: once the child has exited its slave end is gone, so any
+    # write still blocked on a full PTY has returned (EIO) and released the lock.
+    if s is not None:
+        _close_master(s)
 
 
 def spawn(session_id: str, cmd: list[str], env: dict, cols: int, rows: int) -> int:
@@ -119,6 +142,10 @@ def spawn(session_id: str, cmd: list[str], env: dict, cols: int, rows: int) -> i
         "pid": proc.pid,
         "master_fd": master_fd,
         "proc": proc,
+        # Set (without the lock) the moment the session is killed; write_session
+        # checks it under the lock. The fd itself is closed later, under the lock.
+        "closed": False,
+        "lock": threading.Lock(),
     }
     pty_broadcaster.register(session_id, master_fd)
     logger.info("Spawned session %s: pid=%d cmd=%s", session_id[:8], proc.pid, cmd)
@@ -129,6 +156,25 @@ def get_fd(session_id: str) -> Optional[int]:
     """Return the master PTY fd for a session, or None if not active."""
     s = _active.get(session_id)
     return s["master_fd"] if s else None
+
+
+def write_session(session_id: str, expected_fd: int, data: bytes) -> bool:
+    """Write input to a session's PTY only if it is still the process the caller
+    attached to. Returns False (and writes nothing) if the session was killed,
+    restarted onto another fd, or is shutting down.
+
+    Callers that hold an fd across awaits (the WebSocket reader) must use this
+    rather than write_all: after kill() the fd number is released and may be
+    reused by an unrelated file. Blocking — run it in an executor.
+    """
+    s = _active.get(session_id)
+    if s is None or s["master_fd"] != expected_fd:
+        return False
+    with s["lock"]:
+        if s["closed"]:
+            return False
+        write_all(expected_fd, data)
+    return True
 
 
 def write_all(fd: int, data: bytes) -> None:
@@ -175,6 +221,7 @@ def kill(session_id: str) -> None:
     s = _active.pop(session_id, None)
     if not s:
         return
+    s["closed"] = True  # no new writes from here on
     pty_broadcaster.unregister(session_id)
     pid = s["pid"]
     proc = s["proc"]
@@ -182,12 +229,9 @@ def kill(session_id: str) -> None:
         os.kill(pid, signal.SIGTERM)
     except (ProcessLookupError, OSError):
         pass
-    # Wait and SIGKILL in a background thread so we don't block the event loop (MED-7)
-    threading.Thread(target=_kill_with_sigkill, args=(pid, proc), daemon=True).start()
-    try:
-        os.close(s["master_fd"])
-    except OSError:
-        pass
+    # Wait, SIGKILL and close the fd in a background thread so we don't block the
+    # event loop (MED-7) or close the fd under a write that is still in flight.
+    threading.Thread(target=_kill_with_sigkill, args=(pid, proc, s), daemon=True).start()
     logger.info("Killed session %s (pid=%d)", session_id[:8], pid)
 
 
@@ -224,9 +268,7 @@ def kill_all(timeout: float = 5.0) -> None:
     for session_id in list(_active):
         s = _active.pop(session_id, None)
         if s:
+            s["closed"] = True
             pty_broadcaster.unregister(session_id)
-            try:
-                os.close(s["master_fd"])
-            except OSError:
-                pass
+            _close_master(s)
     logger.info("kill_all: cleaned up %d sessions", len(procs))

@@ -10,7 +10,13 @@ register()       called by pty_service.spawn() — stores the fd, no task yet
 ensure_reader()  called from async context after spawn (session_service) — starts the task
 subscribe()      called per WebSocket connection — returns a dedicated output queue
 unsubscribe()    called on WebSocket disconnect — removes the queue
-unregister()     called by pty_service.kill() — cancels the task and cleans up
+unregister()     called by pty_service.kill() — cancels the task, wakes every
+                 subscriber with DETACHED and cleans up
+
+Queue items: bytes (output), None (the process exited on its own), or DETACHED
+(the session was killed / restarted / deleted by the backend — the socket must
+let go of it without recording the session as stopped, because a restart may
+already have put a new process under the same session id).
 """
 import asyncio
 import errno
@@ -53,6 +59,25 @@ class _State:
 
 _sessions: dict[str, _State] = {}
 
+# Sentinel put on subscriber queues by unregister(). Distinct from None (EOF).
+DETACHED = object()
+
+
+def _put_final(q: asyncio.Queue, item) -> None:
+    """Deliver a terminal sentinel even if the queue is full of unread output.
+
+    Dropping the sentinel would leave the socket's writer waiting forever on a
+    session that no longer exists, so evict the oldest chunk to make room.
+    """
+    try:
+        q.put_nowait(item)
+    except asyncio.QueueFull:
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        q.put_nowait(item)
+
 
 # ── Lifecycle ────────────────────────────────────────────────────────────────
 
@@ -64,7 +89,13 @@ def register(session_id: str, master_fd: int) -> None:
 def unregister(session_id: str) -> None:
     """Sync — safe to call from pty_service.kill()."""
     state = _sessions.pop(session_id, None)
-    if state and state.task and not state.task.done():
+    if state is None:
+        return
+    state.closed = True
+    for q in list(state.subscribers):
+        _put_final(q, DETACHED)
+    state.subscribers.clear()
+    if state.task and not state.task.done():
         state.task.cancel()
 
 
@@ -107,10 +138,7 @@ def broadcast_shutdown() -> None:
     for session_id, state in _sessions.items():
         state.closed = True
         for q in list(state.subscribers):
-            try:
-                q.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
+            _put_final(q, None)
         state.subscribers.clear()
 
 
@@ -180,18 +208,17 @@ async def _reader_loop(session_id: str) -> None:
     while True:
         chunk = await loop.run_in_executor(None, _read)
 
-        state = _sessions.get(session_id)
-        if state is None:
+        current = _sessions.get(session_id)
+        if current is not state:
+            # Unregistered, or restarted onto a new PTY under the same id —
+            # this reader's fd is no longer the session's.
             break
 
         if not chunk:
             # PTY closed — notify all subscribers and stop
             state.closed = True
             for q in list(state.subscribers):
-                try:
-                    q.put_nowait(None)
-                except asyncio.QueueFull:
-                    pass
+                _put_final(q, None)
             state.subscribers.clear()
             break
 

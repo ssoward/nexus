@@ -120,7 +120,7 @@ class TestLiveLoop:
         writes = []
         resizes = []
         monkeypatch.setattr(ws_module.pty_service, "get_fd", lambda sid: 7)
-        monkeypatch.setattr(ws_module.pty_service, "write_all", lambda fd, data: writes.append((fd, data)))
+        monkeypatch.setattr(ws_module.pty_service, "write_session", lambda sid, fd, data: writes.append((fd, data)) or True)
         monkeypatch.setattr(ws_module.pty_service, "resize", lambda sid, cols, rows: resizes.append((cols, rows)))
         # subscribe returns an empty queue the writer will block on until cancelled
         monkeypatch.setattr(ws_module.pty_broadcaster, "subscribe", lambda sid: asyncio.Queue())
@@ -158,7 +158,7 @@ class TestLiveLoop:
         token = await _issue_token(setup_db, test_user["id"])
         writes = []
         monkeypatch.setattr(ws_module.pty_service, "get_fd", lambda sid: 7)
-        monkeypatch.setattr(ws_module.pty_service, "write_all", lambda fd, data: writes.append(data))
+        monkeypatch.setattr(ws_module.pty_service, "write_session", lambda sid, fd, data: writes.append(data) or True)
         monkeypatch.setattr(ws_module.pty_broadcaster, "subscribe", lambda sid: asyncio.Queue())
         monkeypatch.setattr(ws_module.pty_broadcaster, "unsubscribe", lambda sid, q: None)
         monkeypatch.setattr(ws_module.pty_broadcaster, "get_raw_buffer", lambda sid: b"")
@@ -246,3 +246,42 @@ class TestLiveLoop:
         second = FakeWebSocket(headers=_proto_headers(token))
         await terminal_ws(second, VALID_SID)
         assert second.closed[0] == 4401
+
+
+class TestDetach:
+    async def test_detached_closes_4409_without_marking_stopped(self, setup_db, test_user, monkeypatch):
+        """Kill/restart/delete wakes the socket; it must close with a retryable
+        code and leave the row alone (a restart may already have it RUNNING)."""
+        await _insert_session(setup_db, test_user["id"])
+        token = await _issue_token(setup_db, test_user["id"])
+        monkeypatch.setattr(ws_module.pty_service, "get_fd", lambda sid: 7)
+        q = asyncio.Queue()
+        q.put_nowait(ws_module.pty_broadcaster.DETACHED)
+        monkeypatch.setattr(ws_module.pty_broadcaster, "subscribe", lambda sid: q)
+        monkeypatch.setattr(ws_module.pty_broadcaster, "unsubscribe", lambda sid, q: None)
+
+        wsk = FakeWebSocket(headers=_proto_headers(token), hang_after=True)
+        await asyncio.wait_for(terminal_ws(wsk, VALID_SID), timeout=5)
+
+        assert wsk.closed[0] == ws_module.CLOSE_DETACHED
+        assert wsk.closed[0] not in (4401, 4404, 4410)  # client must retry
+        assert not any('"session_dead"' in s for s in wsk.sent)
+        row = await setup_db.fetchone("SELECT status FROM sessions WHERE id = ?", (VALID_SID,))
+        assert row["status"] == SessionStatus.RUNNING.value
+
+    async def test_input_after_detach_is_not_written_and_closes(self, setup_db, test_user, monkeypatch):
+        await _insert_session(setup_db, test_user["id"])
+        token = await _issue_token(setup_db, test_user["id"])
+        monkeypatch.setattr(ws_module.pty_service, "get_fd", lambda sid: 7)
+        monkeypatch.setattr(ws_module.pty_service, "write_session", lambda sid, fd, data: False)
+        monkeypatch.setattr(ws_module.pty_broadcaster, "subscribe", lambda sid: asyncio.Queue())
+        monkeypatch.setattr(ws_module.pty_broadcaster, "unsubscribe", lambda sid, q: None)
+
+        wsk = FakeWebSocket(
+            headers=_proto_headers(token),
+            inbound=['{"type":"input","data":"ls\\n"}', '{"type":"ping"}'],
+            hang_after=True,
+        )
+        await asyncio.wait_for(terminal_ws(wsk, VALID_SID), timeout=5)
+        assert wsk.closed[0] == ws_module.CLOSE_DETACHED
+        assert not any('"pong"' in s for s in wsk.sent)  # stopped reading after the refusal

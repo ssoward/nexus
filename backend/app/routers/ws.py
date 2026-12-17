@@ -31,6 +31,12 @@ PING_INTERVAL = 20
 PONG_TIMEOUT = 30
 OUTPUT_QUEUE_MAX = 500
 
+# Close code when the backend kills, restarts or deletes the session under an
+# open socket. Deliberately NOT one of the client's no-retry codes (4401/4404/
+# 4410): the client reconnects and the handshake then reports the real state —
+# a restarted session re-attaches, a deleted one gets 4404, a stopped one 4410.
+CLOSE_DETACHED = 4409
+
 # Private-mode SET sequences that make the terminal emit input on their own
 # (mouse position/button reports, focus in/out). A full-screen TUI (Claude Code,
 # vim…) enables these and disables them on exit — but the disabling RESET can be
@@ -198,6 +204,11 @@ async def terminal_ws(websocket: WebSocket, session_id: str):
     async def _ws_writer():
         while True:
             chunk = await output_queue.get()
+            if chunk is pty_broadcaster.DETACHED:
+                # Don't touch the session row: a restart may already have
+                # marked it RUNNING on a new process.
+                await websocket.close(code=CLOSE_DETACHED, reason="Session process replaced or ended")
+                break
             if chunk is None:
                 await websocket.send_text(json.dumps({
                     "type": "session_dead",
@@ -236,7 +247,15 @@ async def terminal_ws(websocket: WebSocket, session_id: str):
                         }))
                         continue
                     encoded = data.encode()
-                    await loop.run_in_executor(None, pty_service.write_all, master_fd, encoded)
+                    # write_session refuses if this fd no longer belongs to the
+                    # session (killed/restarted since we attached) — the number
+                    # may already be reused by an unrelated file.
+                    written = await loop.run_in_executor(
+                        None, pty_service.write_session, session_id, master_fd, encoded,
+                    )
+                    if not written:
+                        await websocket.close(code=CLOSE_DETACHED, reason="Session process replaced or ended")
+                        return
 
                 elif ftype == "resize":
                     try:

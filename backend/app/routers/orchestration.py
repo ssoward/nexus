@@ -116,5 +116,9 @@ async def send_session_input(
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Rate limit exceeded")
 
     loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, pty_service.write_all, master_fd, body.data.encode())
+    written = await loop.run_in_executor(
+        None, pty_service.write_session, session_id, master_fd, body.data.encode(),
+    )
+    if not written:  # killed or restarted while we waited on the rate limiter
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="Session PTY not attached")
     return {"ok": True}
