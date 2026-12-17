@@ -110,14 +110,15 @@ async def _reload_caddy() -> None:
         )
         return
 
-    rc, err = await _run(
-        docker, "exec", "nexus-caddy-1",
-        "caddy", "reload", "--config", "/etc/caddy/Caddyfile",
-    )
+    # The Caddyfile sets `admin off`, so `caddy reload` (which posts to the
+    # admin API on :2019) can never succeed. Restarting the container makes
+    # Caddy re-read the cert files at startup; open WebSockets reconnect on
+    # their own.
+    rc, err = await _run(docker, "restart", "nexus-caddy-1")
     if rc == 0:
-        logger.info("Caddy reloaded with new TLS certs")
+        logger.info("Caddy restarted with new TLS certs")
     else:
-        logger.error("Caddy reload failed (exit %d): %s", rc, err)
+        logger.error("Caddy restart failed (exit %d): %s", rc, err)
 
 
 async def tls_renewal_loop(domain: str, cert_dir: str) -> None:

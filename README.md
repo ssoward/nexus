@@ -215,7 +215,9 @@ TLS_AUTO_RENEW=true
 
 The backend then checks the certificate on startup and every 6 hours. Once it has
 under 30 days left, it runs `tailscale cert`, atomically replaces
-`certs/<domain>.{crt,key}`, and reloads Caddy in place.
+`certs/<domain>.{crt,key}`, and restarts the `nexus-caddy-1` container so Caddy
+picks up the new cert (the Caddyfile runs with `admin off`, so an in-place
+`caddy reload` is not possible; open terminals reconnect on their own).
 
 The flag is normally all you need — the hostname to renew is resolved in this order:
 
@@ -236,6 +238,11 @@ tailscale cert <hostname>.tail<id>.ts.net
 cp <new files> certs/
 docker compose restart caddy
 ```
+
+On Linux, `tailscale cert` is refused (`Access denied: cert access denied`) unless
+the user running the backend is the Tailscale operator. Grant it once with
+`sudo tailscale set --operator=$USER`, or auto-renewal fails every 6 hours until the
+cert expires.
 
 On macOS `tailscale cert` does not require `sudo`, and the CLI is not on `PATH` —
 it lives at `/Applications/Tailscale.app/Contents/MacOS/Tailscale`. Auto-renewal
@@ -481,7 +488,7 @@ WEBAUTHN_ORIGIN=https://your-machine.tail12345.ts.net
 | `WEBAUTHN_ORIGIN` | No | Machine-local WebAuthn origin; overrides `webauthn.origin` in `config.yml` |
 | `CADDY_HOST_PORT` | No | Host port Caddy is published on (default `8443`, fronted by `tailscale serve --tcp=443`); `443` only makes sense together with `CADDY_BIND` set to the Tailscale IP |
 | `DOCKER_WAIT_SECS` | No | How long `start.sh` waits for a daemon it just launched (default `90`); raise it on slow machines |
-| `TLS_AUTO_RENEW` | No | `true` to auto-renew the Tailscale cert and reload Caddy (default off) |
+| `TLS_AUTO_RENEW` | No | `true` to auto-renew the Tailscale cert and restart Caddy (default off; on Linux the backend user must be the Tailscale operator) |
 | `TLS_DOMAIN` | No | Cert hostname to renew (falls back to `NEXUS_HOST`, then `webauthn.rp_id`) |
 | `TLS_CERT_DIR` | No | Where the cert/key live (default `./certs`); relative paths resolve against the repo root |
 | `NEXUS_SETUP_TOKEN` | No | When set, `/api/auth/create-user` (the one-time owner registration) must present the same value in `setup_token`, so whoever reaches a fresh install first on the network cannot claim it. Remove it after the owner account exists |
