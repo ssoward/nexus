@@ -24,6 +24,7 @@ echo "$DOCKER_OUT"; exit "${DOCKER_RC:-0}"
 EOF
 cat > "$MOCKBIN/tailscale" <<'EOF'
 #!/usr/bin/env bash
+[[ "$1" == "serve" && "$2" == "--bg" ]] && { echo "$*" >> "$TS_CALLS"; exit "${TS_APPLY_RC:-0}"; }
 echo "$TS_OUT"; exit "${TS_RC:-0}"
 EOF
 chmod +x "$MOCKBIN"/*
@@ -37,7 +38,8 @@ REPO_ROOT="$REPO_ROOT"
 source "$REPO_ROOT/scripts/nexus-lib.sh"
 
 # Export control vars so mock subprocesses can read them.
-export COLIMA_OUT COLIMA_RC TS_OUT TS_RC
+TS_CALLS="$MOCKBIN/ts.calls"; : > "$TS_CALLS"
+export COLIMA_OUT COLIMA_RC TS_OUT TS_RC TS_CALLS TS_APPLY_RC
 
 COLIMA_OUT="colima is running"; COLIMA_RC=0
 colima_running; assert_eq "0" "$?" "colima_running true when running"
@@ -55,6 +57,41 @@ tailscale_route_present; assert_eq "0" "$?" "tailscale route present"
 TS_OUT="No serve config"; TS_RC=0
 tailscale_route_present; assert_eq "1" "$?" "tailscale route absent"
 
+# ── PROXY-protocol route detection (serve status --json) ────────────────────
+TS_OUT='{ "TCP": { "443": { "TCPForward": "localhost:8443", "ProxyProtocol": 2 } } }'; TS_RC=0
+tailscale_route_has_proxy_protocol; assert_eq "0" "$?" "route with ProxyProtocol 2 detected"
+
+TS_OUT='{ "TCP": { "443": { "TCPForward": "localhost:8443" } } }'; TS_RC=0
+tailscale_route_has_proxy_protocol; assert_eq "1" "$?" "plain route is not PROXY"
+
+TS_OUT='{ "TCP": { "443": { "TCPForward": "localhost:9443", "ProxyProtocol": 2 } } }'; TS_RC=0
+tailscale_route_has_proxy_protocol; assert_eq "1" "$?" "PROXY route to another port does not count"
+
+# ── ensure_tailscale_route never sends PROXY headers to a Caddy that can't take them
+# No NEXUS_HOST → caddy_accepts_proxy_protocol is false → keep the plain route.
+unset NEXUS_HOST
+: > "$TS_CALLS"
+TS_OUT="tcp://0.0.0.0:443 -> tcp://localhost:8443"; TS_RC=0
+ensure_tailscale_route; assert_eq "0" "$?" "plain route kept when Caddy is not PROXY-ready"
+assert_eq "" "$(cat "$TS_CALLS")" "no route change when Caddy is not PROXY-ready"
+
+: > "$TS_CALLS"
+TS_OUT="No serve config"; TS_RC=0
+ensure_tailscale_route
+assert_eq "serve --bg --tcp=443 tcp://localhost:8443" "$(cat "$TS_CALLS")" "missing route created plain (no PROXY) when Caddy is not ready"
+
+# Caddy PROXY-ready (probe stubbed) → route switched to PROXY v2.
+caddy_accepts_proxy_protocol() { return 0; }
+: > "$TS_CALLS"
+TS_OUT="tcp://0.0.0.0:443 -> tcp://localhost:8443"; TS_RC=0
+ensure_tailscale_route
+assert_eq "serve --bg --tcp=443 --proxy-protocol=2 tcp://localhost:8443" "$(cat "$TS_CALLS")" "route upgraded to PROXY v2 once Caddy accepts it"
+
+# Tailscale too old for --proxy-protocol → falls back, route left in place.
+: > "$TS_CALLS"; TS_APPLY_RC=1
+ensure_tailscale_route; assert_eq "0" "$?" "old tailscale: existing plain route kept"
+TS_APPLY_RC=0
+
 # ── LaunchAgent plist templates must set PATH ────────────────────────────────
 # The menu bar app probes `colima status`, which does a PATH lookup for its
 # limactl/docker dependencies. If the menubar agent's PATH lacks /opt/homebrew/bin
@@ -62,7 +99,7 @@ tailscale_route_present; assert_eq "1" "$?" "tailscale route absent"
 # healthy. Both agents must therefore render an EnvironmentVariables PATH that
 # includes /opt/homebrew/bin. Render exactly as macos/install.sh does.
 PATH_VALUE="/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin:$REPO_ROOT/backend/.venv/bin"
-for label in stack menubar; do
+for label in stack menubar edge; do
   rendered="$(sed -e "s#@REPO_ROOT@#$REPO_ROOT#g" -e "s#@HOME@#$HOME#g" -e "s#@PATH@#$PATH_VALUE#g" \
               "$REPO_ROOT/macos/com.nexus.$label.plist.template")"
   case "$rendered" in

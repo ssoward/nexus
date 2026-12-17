@@ -8,7 +8,7 @@ services:
     ports:
       # CADDY_BIND is the host interface Docker publishes the TLS port on.
       # Default 127.0.0.1: reachable only on this machine, so front it with
-      #   tailscale serve --bg --tcp=443 tcp://localhost:${CADDY_HOST_PORT:-8443}
+      #   tailscale serve --bg --tcp=443 --proxy-protocol=2 tcp://localhost:${CADDY_HOST_PORT:-8443}
       # which exposes it to the tailnet ONLY. Setting CADDY_BIND=0.0.0.0 also
       # exposes the port to every LAN/Wi-Fi peer of this machine — don't unless
       # you have a host firewall doing the same job.

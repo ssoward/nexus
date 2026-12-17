@@ -41,7 +41,7 @@ Typical uses:
 - **Paste that works everywhere** — desktop `Cmd`/`Ctrl`+`V`, right-click paste, mobile long-press and the keybar **Paste** button all go through one path: newlines become CR, and when the running app has enabled bracketed paste (Claude Code, zsh, vim) the text is wrapped in `ESC[200~ … ESC[201~` and sent as a single frame, so a multi-line paste lands as one block instead of submitting line by line. Embedded paste markers are stripped so clipboard content cannot break out of the bracket and run as typed commands. Pastes up to 256,000 characters are accepted; anything larger is refused with a visible warning rather than silently dropped
 - **Display zoom (A− / A+)** — scale the whole interface *and* the terminal font for small or high-density screens: header buttons, `Ctrl`/`Cmd` `+` `−` `0`, or independent interface/terminal controls in Settings → Display. Persisted per device; the terminal refits and re-reports its geometry to the PTY on every change. See [Display & Accessibility](#display--accessibility)
 - **Output history on attach** — opening an already-running session replays the server-side ring buffer (up to 512 KB of recent output), tmux-attach style, so you see what happened before you connected — from any device or tab. Full-screen TUIs that use the alternate screen buffer (Claude Code, vim, less) are detected and *not* raw-replayed — the backend instead nudges the app to emit one clean full repaint via `SIGWINCH`, avoiding the "old text bleeding under the new prompt" overlay that raw replay of alt-screen frames causes (desktop and mobile alike)
-- **Session recovery** — enabled via `recovery.enabled` in `config.yml`: on graceful shutdown, ring buffers are serialized (AES-GCM encrypted at rest) to `~/.nexus/recovery.enc`. After a restart those sessions show a `recovering` badge and are re-spawned **lazily on their first reconnect** — simply reopening the app re-attaches each one (its PTY respawns and buffered output replays, within `recovery.ttl_hours`) and flips it back to `running`. Scrollback often contains secrets, so the file is encrypted with the app's derived key and written `0600`.
+- **Session recovery** — enabled via `recovery.enabled` in `config.yml`: on graceful shutdown, ring buffers are serialized (AES-GCM encrypted at rest) to `~/.nexus/recovery.enc`. After a restart those sessions show a `recovering` badge and are re-spawned **lazily on their first reconnect** — simply reopening the app re-attaches each one (its PTY respawns and buffered output replays, within `recovery.ttl_hours`) and flips it back to `running`. Open tabs survive the restart on their own: the backend closes their sockets with `1012` (service restart) instead of reporting the process as exited, and the client keeps retrying for about 45 s, then reattaches with replay. The file is a one-shot snapshot — startup loads it into memory and deletes it, so a later crash or `kill -9` never "recovers" stale scrollback from an old shutdown. Scrollback often contains secrets, so the file is encrypted with the app's derived key and written `0600`.
 - **Visibility-triggered reconnect** — returning from a backgrounded tab automatically reconnects WebSocket and replays missed output
 - **Inactivity detection** — amber pulsing border and sidebar badge after 60 seconds of no output
 
@@ -279,9 +279,12 @@ The compose file publishes Caddy on **`${CADDY_BIND:-127.0.0.1}:${CADDY_HOST_POR
 TS=/Applications/Tailscale.app/Contents/MacOS/Tailscale
 "$TS" funnel --https=443 off          # ensure Funnel is off (tailnet-only)
 "$TS" serve reset
-"$TS" serve --bg --tcp=443 tcp://localhost:8443   # persists across reboots
-"$TS" serve status                    # verify
+docker compose restart caddy          # load the Caddyfile's proxy_protocol listener FIRST
+"$TS" serve --bg --tcp=443 --proxy-protocol=2 tcp://localhost:8443   # persists across reboots
+"$TS" serve status --json             # verify: "ProxyProtocol": 2
 ```
+
+**Real client IPs (`--proxy-protocol=2`).** `tailscale serve` is a plain TCP forward, so without it every request reaches Caddy from the same local forwarder address — and the backend keys rate limits and audit rows on that one address, so all clients share one rate-limit bucket. With `--proxy-protocol=2` Tailscale prepends a PROXY header carrying the real tailnet address; the Caddyfile's `proxy_protocol` listener wrapper reads it (trusted only from loopback/private ranges, so keep `CADDY_BIND` on loopback), and it flows to the backend as `X-Real-IP`. Order matters: a Caddy still running a Caddyfile *without* the wrapper fails every TLS handshake once the route sends PROXY headers, so restart Caddy before switching the route. `start.sh` and the macOS edge agent do this for you — they only switch the route after probing that Caddy accepts a PROXY header (`curl --haproxy-protocol`), and otherwise keep a plain route.
 
 Sanity check from another tailnet device: `curl -s https://<your-machine>.tail<id>.ts.net/api/health` → `{"status":"healthy"}`. From the LAN (not the tailnet) the port must be unreachable.
 
@@ -429,6 +432,17 @@ bash macos/install-backend-agent.sh
 ```
 
 This renders and bootstraps `com.nexus.backend` (running `scripts/nexus-backend.sh`, which sources `.env`, sets `CONFIG_PATH`, and execs uvicorn on `127.0.0.1:8000`). It boots out any prior copy and kills a stray hand-launched uvicorn first so the port is handed cleanly to the supervised process. Logs: `~/.nexus/logs/backend.{out,err}.log`. Verify with `launchctl print gui/$(id -u)/com.nexus.backend | grep -i state` and `curl -fsS http://127.0.0.1:8000/api/health`. Do **not** run this alongside the full `com.nexus.stack` agent — both bind `:8000`.
+
+#### Edge supervisor (colima + Caddy + tailscale route)
+
+`com.nexus.backend` keeps only uvicorn alive. If Caddy runs in **colima**, nothing restarts colima after a reboot, so Caddy stays down while the persisted `tailscale serve` route keeps forwarding `:443` into a dead port — browsers see a TLS reset ("connection reset by peer"). Install the edge supervisor alongside the backend agent:
+
+```bash
+brew install docker                 # colima's boot-time dependency check needs a docker CLI on the Homebrew PATH
+bash macos/install-edge-agent.sh
+```
+
+It renders `scripts/nexus-paths.sh` and bootstraps `com.nexus.edge`, which runs `scripts/nexus-edge.sh` at login and every 60 s. Each pass, idempotently: starts colima if it is down (waiting a pass if colima is already starting, e.g. under `brew services`), starts Caddy if its container is gone or restarts it if it is up but not answering TLS on `CADDY_HOST_PORT`, and (re)applies the `tailscale serve` route — switching it to PROXY protocol only once Caddy accepts a PROXY header. It logs only what it fixes, to `~/.nexus/logs/edge.err.log`. Verify with `launchctl print gui/$(id -u)/com.nexus.edge | grep -E 'state|last exit'`. `install-backend-agent.sh` prints a reminder if colima is installed but the edge agent is not, and `macos/uninstall.sh` removes all four agents (`stack`, `menubar`, `backend`, `edge`).
 
 > **Reboot resilience note:** `com.nexus.backend`'s `KeepAlive`/`RunAtLoad` only covers uvicorn — the independently-run Caddy container is Docker Desktop's responsibility, and Docker Desktop does **not** start at login by default. Enable **Docker Desktop → Settings → General → "Start Docker Desktop when you sign in"** (or check the `AutoStart` key in `~/Library/Group Containers/group.com.docker/settings-store.json`), otherwise a reboot leaves the backend healthy but unreachable — Caddy simply never comes back.
 
@@ -955,6 +969,8 @@ See also [`SECURITY.md`](SECURITY.md) for the threat model, operator responsibil
 | Rate-limit IP trust | Forwarded-IP headers (`X-Real-IP`/`X-Forwarded-For`) are honored only when the direct peer is the local Caddy proxy (loopback or an RFC 1918 Docker bridge range — explicitly *not* the Tailscale 100.64/10 range); otherwise the limiter keys on the real peer so headers can't be spoofed to bypass limits. Audit rows use the same resolved client IP, so they record the tailnet address rather than the proxy |
 | Cross-site requests | Second CSRF layer on top of `SameSite=Strict`: `OriginCheckMiddleware` rejects any POST/PATCH/DELETE with `Sec-Fetch-Site: cross-site`, an opaque (`null`) Origin, or an `Origin` that is neither the configured WebAuthn origin nor the request's own Host. Requests without an Origin header (curl, `wctl.py`) pass and still need the cookie. The WebSocket handshake applies the same check (close code 4403), so a foreign page cannot open a terminal socket even with a token |
 | Input after a session ends | When a session is killed, restarted or deleted, every open terminal socket for it is closed with code 4409 (which the client retries, so a restarted session simply re-attaches) and later input is refused. Writes are checked against the live process under a per-session lock, and the PTY fd is only closed once the process is reaped, so keystrokes from a stale tab can never land on a reused file descriptor |
+| Viewer cap | At most 5 concurrent sockets per session. A 6th is refused with close code 4429 before it is registered anywhere (no leaked socket record or metric), and the client shows the reason instead of retrying |
+| Real client IPs | `tailscale serve --proxy-protocol=2` + Caddy's `proxy_protocol` listener wrapper carry the tailnet client address through to `X-Real-IP`, so per-IP rate limits and audit rows are per client rather than one shared bucket for everyone (see [5a](#5a-tailnet-only-exposure-caddy-on-loopback--tailscale-serve-the-default)) |
 | WS token security | Single-use, 60-second TTL, bound to a specific session ID, atomic consume |
 | TOTP replay | Used codes recorded; reuse within 90 s rejected |
 | Security headers | CSP, HSTS with `preload`, X-Frame-Options, X-Content-Type-Options, Referrer-Policy |

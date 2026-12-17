@@ -1,6 +1,24 @@
 {
   admin off
   auto_https off
+
+  # `tailscale serve --tcp=443 --proxy-protocol=2` prepends a PROXY header with
+  # the real tailnet client address; without it Caddy only sees the local
+  # forwarder (docker-proxy / colima), so X-Real-IP — and with it the backend's
+  # per-IP rate limits and audit rows — collapse onto one address.
+  # Connections without a header are still accepted as-is (direct binds,
+  # health probes). The header is only trusted from loopback and the private
+  # ranges Docker forwards through — keep CADDY_BIND on loopback, or a LAN peer
+  # could forge its address.
+  servers {
+    listener_wrappers {
+      proxy_protocol {
+        timeout 5s
+        allow 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+      }
+      tls
+    }
+  }
 }
 
 # NEXUS_HOST is injected by docker-compose from this machine's .env (required —

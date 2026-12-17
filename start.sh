@@ -140,19 +140,28 @@ docker compose up -d --remove-orphans
 # Caddy is bound to loopback by default, so the tailnet reaches it only through
 # `tailscale serve`, which forwards :443 on the machine's tailnet address to the
 # local port — and nothing else on the LAN can. Persisted by --bg across reboots.
+# The route carries a PROXY v2 header so the backend sees real client IPs; it is
+# only switched on once Caddy is confirmed to accept that header (see
+# scripts/nexus-lib.sh: ensure_tailscale_route).
 if [[ "$CADDY_BIND" == "127.0.0.1" ]]; then
-  TS_BIN="$(command -v tailscale || true)"
-  [[ -z "$TS_BIN" && -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]] \
-    && TS_BIN=/Applications/Tailscale.app/Contents/MacOS/Tailscale
-  if [[ -n "$TS_BIN" ]]; then
-    if ! "$TS_BIN" serve status 2>/dev/null | grep -q "tcp://localhost:${CADDY_HOST_PORT}"; then
-      echo "Exposing Caddy to the tailnet: tailscale serve --bg --tcp=443 tcp://localhost:${CADDY_HOST_PORT}"
-      "$TS_BIN" serve --bg --tcp=443 "tcp://localhost:${CADDY_HOST_PORT}" \
-        || echo "WARNING: tailscale serve failed — run it manually or the app is reachable only on this machine." >&2
+  TAILSCALE_BIN="$(command -v tailscale || true)"
+  [[ -z "$TAILSCALE_BIN" && -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]] \
+    && TAILSCALE_BIN=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+  if [[ -n "$TAILSCALE_BIN" ]]; then
+    DOCKER_BIN="$(command -v docker)"
+    # shellcheck source=scripts/nexus-lib.sh
+    source "$REPO_ROOT/scripts/nexus-lib.sh"
+    # `compose up -d` leaves a running Caddy on its old config even if the
+    # bind-mounted Caddyfile changed; restart it once so the proxy_protocol
+    # listener is live before the route starts sending PROXY headers.
+    if ! caddy_accepts_proxy_protocol && grep -q proxy_protocol "$REPO_ROOT/Caddyfile"; then
+      docker compose restart caddy >/dev/null && sleep 2
     fi
+    ensure_tailscale_route \
+      || echo "WARNING: tailscale serve failed — run it manually or the app is reachable only on this machine." >&2
   else
     echo "WARNING: tailscale CLI not found. Expose Caddy with:" >&2
-    echo "  tailscale serve --bg --tcp=443 tcp://localhost:${CADDY_HOST_PORT}" >&2
+    echo "  tailscale serve --bg --tcp=443 --proxy-protocol=2 tcp://localhost:${CADDY_HOST_PORT}" >&2
   fi
 fi
 
